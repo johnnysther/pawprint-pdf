@@ -591,14 +591,14 @@ def foot(m):
     if same:
         m.center(m.w("원본과 같음을 확인합니다."), 11.5)
     if same or who or m.stamp:  # A name or stamp that was entered is always printed
-        tail = m.w("(서명 또는 인)")
+        tail, tw, off = m.signed_by(10)
         m.y += 18
         s = m.w("확인자") + "   " + (who or " " * 18)
         z = m.within(s, 12, m.W - 220)
-        w, tw = m.width(s, z), m.width(tail, 10)
+        w = m.width(s, z)
         x = (m.W - w - tw - 14) / 2
         m.put(x, m.y, s, z)
-        m.put(x + w + 14, m.y + 1, tail, 10)
+        m.put(x + w + 14 + off, m.y + 1, tail, 10)
         m.put_stamp(x + w + 14 + tw / 2, m.y + 7)
 
 

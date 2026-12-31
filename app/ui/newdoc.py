@@ -23,6 +23,7 @@ class Sheet(QLabel):
     """Show one page fitted to the window size. Placed in a Board, it can be zoomed."""
     picked = Signal(str)  # Text of the clicked line
     board, scale = None, 0  # scale is the zoom factor. 0 fits the window
+    wake = None  # Called when the mouse comes over the page
 
     def __init__(self):
         super().__init__(alignment=Qt.AlignCenter)
@@ -80,6 +81,11 @@ class Sheet(QLabel):
         super().resizeEvent(e)
         if not self.board:
             self.draw()
+
+    def enterEvent(self, e):
+        super().enterEvent(e)
+        if self.wake:
+            self.wake()
 
     def turn(self, d):
         if self.data and 0 <= self.n + d < self.count:
@@ -205,7 +211,7 @@ def _seal():
     from PIL import Image, ImageDraw, ImageFont
     im, b = Image.new("RGBA", (240, 240), (255, 255, 255, 0)), io.BytesIO()
     g = ImageDraw.Draw(im)
-    g.ellipse((8, 8, 232, 232), fill=(255, 255, 255, 235), outline=(206, 32, 41, 255), width=12)
+    g.ellipse((8, 8, 232, 232), outline=(206, 32, 41, 255), width=12)
     try:
         g.text((120, 120), "예시", fill=(206, 32, 41, 255), font=ImageFont.truetype("malgunbd.ttf", 76), anchor="mm")
     except OSError:
@@ -284,6 +290,7 @@ class NewDocument(Dialog):
         self.old = set(self.kept)
         self.saved_path, self.result_pdf, self.result_name, self.result_items = None, None, None, []
         self.people, self.cards = [], None  # Photos of identity cards. They live only as long as this window and are in no draft
+        self.mover, self.adder = None, None  # Moving things in the preview, and the rows added to the form's table
         self.canvas = None  # (width, height, page count) if free layout on a blank document was chosen
         theme.fit(self, 1280, 860)
         self.tree = QTreeWidget()
@@ -408,9 +415,11 @@ class NewDocument(Dialog):
         self.pager = Pager()
         self.sheet, self.pages, self.turns = self.pager.sheet, self.pager.pages, self.pager.turns
         self.sheet.picked.connect(self._locate)
-        self.sheet.setToolTip("미리 보기에서 내용이나 문구를 클릭하면 해당 편집 항목으로 이동합니다")
+        self.sheet.wake = self._wake
         self.over_btn = button("업무보고서 양식으로 변경", self._to_brief)
         self.over_btn.hide()
+        self.home_btn = button("기본 배치로 복원", self._put_back, "plain", tip="이동한 항목을 모두 기본 위치로 되돌립니다")
+        self.home_btn.hide()
         self.pager.foot.addWidget(self.over_btn)
         self.guide = label("", "", True)
         self.guide.setOpenExternalLinks(False)
@@ -424,12 +433,13 @@ class NewDocument(Dialog):
         self.views.addTab(self.pager, "미리 보기")
         self.views.addTab(self.shown, "작성 예시")
         self.views.currentChanged.connect(lambda i: self._example() if i else None)
+        self.views.currentChanged.connect(lambda *_: self._moved())
         zooms = row(button("", lambda: self._pager_zoom(1 / 1.25), "nav", "minus", "축소 (Ctrl+마우스 휠)"), button("", lambda: self._pager_zoom(1.25), "nav", "plus", "확대 (Ctrl+마우스 휠)"), gap=0)
-        zooms.setContentsMargins(0, 0, 10, 0)
         for i, s in enumerate(("미리 보기 축소", "미리 보기 확대")):
             zooms.itemAt(i).widget().setAccessibleName(s)
         corner = QWidget()
-        corner.setLayout(zooms)
+        corner.setLayout(row(self.home_btn, zooms, gap=6))  # Beside the zoom buttons, so that the page keeps its size when it appears
+        corner.layout().setContentsMargins(0, 0, 10, 0)
         self.views.setCornerWidget(corner)
         self.name, self.name_mine = QLineEdit(), False
         self.name.setAccessibleName("파일 이름")
@@ -577,6 +587,14 @@ class NewDocument(Dialog):
             self.fields.changed.connect(self.cards.refresh)
             lay.addWidget(self.cards)
         lay.addWidget(self.fields)
+        self.adder, self.kept_rows = None, []
+        if any((b[2] if b[0] == "if" else b)[0] in ("table", "sides", "card") for b in f["blocks"]):
+            from .placework import Adder
+            self.kept_rows = self.store.get("form_rows", {}).get(id, [])
+            self.adder = Adder(f, got.get("rows", self.kept_rows), self.vault)
+            self.adder.changed.connect(self._later)
+            lay.addSpacing(8)
+            lay.addWidget(self.adder)
         if f is forms.BLANK:
             from .canvas import Outline
             self.outline = Outline(self.fields.w["내용"], self.store)
@@ -591,7 +609,7 @@ class NewDocument(Dialog):
         lay2.addWidget(self.words)
         lay2.addStretch(1)
         self.hold2.setWidget(box2)
-        self.stay.setChecked(got.get("stay", bool(saved)))
+        self.stay.setChecked(got.get("stay", bool(saved or self.kept_rows)))
         self.title.setText(f["name"])
         self.note.setText(f.get("note", ""))
         self.note.setVisible(bool(f.get("note")))
@@ -610,19 +628,63 @@ class NewDocument(Dialog):
         self.blank_act.setVisible(f is not forms.BLANK)
         self.money_row.setVisible(any("한글}" in str(b) or b[0] == "total" for b in f["blocks"]))
         self.sheet.n = self.sheet.scale = self.shown.sheet.scale = 0
+        self.can_move = not any(f.get(k) for k in ("mine", "piece", "cards")) and not any(b[0] == "home" for b in f["blocks"])
+        self.sheet.setToolTip("미리 보기에서 내용이나 문구를 클릭하면 해당 항목으로 이동해 편집할 수 있습니다" + ("\n항목을 드래그하면 인쇄 위치를 변경할 수 있습니다" if self.can_move else ""))
+        if self.mover:
+            self.mover.forget()
         self._preview()
 
     def _now(self):
         """Content to restore when the window is reopened."""
         f = self.fields
         return dict(values=f.values(), stamps=f.picked(), words=self.words.value(), name=self.name.text() if self.name_mine else "", stay=self.stay.isChecked(),
-                    auto=(f.auto, f.by), who=f.who, first=f.first, sampled=self.sampled, wrote=f.wrote)
+                    auto=(f.auto, f.by), who=f.who, first=f.first, sampled=self.sampled, wrote=f.wrote, rows=self._rows())
+
+    def _rows(self):
+        """Rows added to the form's table."""
+        return self.adder.value() if self.adder else []
+
+    def _extra(self):
+        """What was typed into the added rows."""
+        rows = self._rows()
+        if not rows:
+            return {}
+        from .. import placing
+        return placing.values(rows)
+
+    def _place(self):
+        """How far each part of this form was moved {part: (right, down)}."""
+        got = self.store.get("form_place", {}).get(self.form["id"], {}) if self.can_move else {}
+        return {k: v for k, v in got.items() if isinstance(v, (list, tuple)) and len(v) == 2 and all(isinstance(x, (int, float)) for x in v)}
+
+    def _form(self):
+        """The form with its added rows and moved parts."""
+        rows, place = self._rows(), self._place()
+        if not rows and not place:
+            return self.form
+        from .. import placing
+        return placing.dress(self.form, rows, place)
+
+    def _wake(self):
+        """Get ready to move things once the mouse comes over the preview."""
+        if self.mover is None and self.form and self.can_move:
+            from .placework import Mover
+            self.mover = Mover(self)
+
+    def _moved(self):
+        """Offer to put everything back only while something is moved."""
+        self.home_btn.setVisible(not self.views.currentIndex() and bool(self._place()))
+
+    def _put_back(self):
+        """Move everything back to where the form has it."""
+        self._wake()
+        self.mover.reset()
 
     def _same(self):
         """Whether nothing changed since the saved content was loaded."""
         self.fields.commit()
         now = self._now()
-        return bool(self.base) and all(now[k] == self.base[k] for k in ("values", "stamps", "words", "name"))
+        return bool(self.base) and all(now[k] == self.base[k] for k in ("values", "stamps", "words", "name", "rows"))
 
     def _stash(self):
         """Keep the content being written."""
@@ -630,7 +692,7 @@ class NewDocument(Dialog):
             self.fields.commit()
             now = self._now()
             self.kept.pop(self.form["id"], None)  # Put the last used form at the end
-            if not self._same() and (self.form["id"] in self.saved or self.fields.touched() or now["words"] != self.store.get("form_words", {}).get(self.form["id"], {}) or self.name_mine):
+            if not self._same() and (self.form["id"] in self.saved or self.fields.touched() or now["words"] != self.store.get("form_words", {}).get(self.form["id"], {}) or self.name_mine or self.adder and self.adder.touched(self.kept_rows)):
                 self.kept[self.form["id"]] = now
 
     def _org(self, form, now, first, start):
@@ -671,7 +733,7 @@ class NewDocument(Dialog):
 
     def _fresh(self):
         """Clear the input and start over."""
-        if (not self._same() and self.fields.touched() or self.cards and self._photos()) and not ask(self, "입력한 내용을 모두 삭제하고 새로 작성할까요?", "모두 삭제"):
+        if (not self._same() and (self.fields.touched() or self.adder and self.adder.touched(self.kept_rows)) or self.cards and self._photos()) and not ask(self, "입력한 내용을 모두 삭제하고 새로 작성할까요?", "모두 삭제"):
             return
         f, self.form = self.form, None
         self.kept.pop(f["id"], None)
@@ -684,7 +746,7 @@ class NewDocument(Dialog):
         self.timer.start()
 
     def _values(self):
-        return {**self.fields.values(), **self._look(), **({"_신분증": self.people} if self.cards else {})}
+        return {**self.fields.values(), **self._extra(), **self._look(), **({"_신분증": self.people} if self.cards else {})}
 
     def _look(self):
         """The input, plus the separately set amount notation and approval line."""
@@ -764,7 +826,7 @@ class NewDocument(Dialog):
     def _make(self, quick=False, seen=None, values=None):
         png, mm = self._seals() if values is None else (None, 18)  # No stamp on a blank form to be filled by hand
         with FZ:
-            return forms.make(self.form, values or self._values(), self.font_box.currentText(), png, mm, quick, self.words.value(), seen)
+            return forms.make(self._form(), values or self._values(), self.font_box.currentText(), png, mm, quick, self.words.value(), seen)
 
     def _preview(self):
         if not self.name_mine:
@@ -776,6 +838,9 @@ class NewDocument(Dialog):
             self.sheet.say(self._where(e))
         self.words.load(self.seen)
         self._turn(0)
+        self._moved()
+        if self.mover:
+            self.mover.fresh()
 
     def _turn(self, d):
         self.pager.turn(d)
@@ -804,11 +869,16 @@ class NewDocument(Dialog):
                     return self.tree.setCurrentItem(g.child(k))
 
     def _locate(self, text):
-        """Move to the field where the text clicked in the preview can be edited."""
+        """Move to the field where the text clicked in the preview can be edited. Returns whether there is one."""
         now, money = self.fields.values(), {f.key for f in self.form["fields"] if f.kind == "money"}
         t = _flat(text)
         if not t or self.form.get("mine"):
-            return
+            return False
+        if self.adder and (w := self.adder.find(t, {_flat(v) for v in now.values() if isinstance(v, str)})):
+            self.tabs.setCurrentIndex(0)
+            self.hold.ensureWidgetVisible(w)
+            w.setFocus()
+            return True
         items = [(0, k, _flat(v)) for k, v in now.items() if isinstance(v, str)]
         items += [(0, k, f"{n:,}") for k in money if (n := digits(now[k])) is not None]
         items += [(0, k, _flat(x)) for k, v in now.items() if isinstance(v, list) for r in v for x in r]
@@ -822,6 +892,8 @@ class NewDocument(Dialog):
             best = max(part, key=lambda x: len(x[2]))[:2]
         if best:
             side, k = best
+            if self.adder:
+                self.adder.aim(k)
             if side and len(x := {m.removesuffix("한글") for m in re.findall(r"\{(.+?)\}", k)}) == 1:
                 f, bare = next((f for f in self.form["fields"] if f.key in x), None), lambda s: re.sub(r"[\W_]", "", s)
                 if f and (f.key in money or bare(re.sub(r"\{.+?\}", "", k)) in ("", bare(f.key), bare(f.label))):  # A line with only the field name and the typed value
@@ -835,6 +907,15 @@ class NewDocument(Dialog):
                 QApplication.sendEvent(area, QEvent(QEvent.LayoutRequest))
                 area.ensureWidgetVisible(w)
                 w.setFocus()
+                return True
+        return False
+
+    def _show_field(self, w):
+        """Move to the input w of the form."""
+        self.tabs.setCurrentIndex(0)
+        self.hold.ensureWidgetVisible(w)
+        w.setFocus()
+        return True
 
     # ----- filled-in example -----
     def _example(self):
@@ -887,7 +968,7 @@ class NewDocument(Dialog):
         self.fields.commit()
         v = self.fields.values()
         bad = self._leftover()
-        bad += forms.problems(self.form, v)
+        bad += forms.problems(self._form(), {**v, **self._extra()})
         if self.cards:
             if not self._photos():
                 return warn(self, "신분증 사진을 먼저 불러오세요.")
@@ -898,7 +979,7 @@ class NewDocument(Dialog):
             text = "\n".join("- " + m.replace("\n", " ") for _, m in bad[:9]) + (f"\n- 그 밖에 {len(bad) - 9}건" if len(bad) > 9 else "")
             if not ask(self, "저장하기 전에 확인하세요.\n\n" + text, yes, "돌아가서 수정"):
                 self.tabs.setCurrentIndex(0)
-                w = self.fields.w[bad[0][0]]
+                w = self.fields.w.get(bad[0][0]) or self.adder.edit(bad[0][0])
                 self.hold.ensureWidgetVisible(w)
                 w.setFocus()
                 return None
@@ -910,7 +991,7 @@ class NewDocument(Dialog):
 
     def _where(self, e):
         """Also report the names of fields with unprintable characters."""
-        odd = forms.odd_letters(self.form, self.fields.values(), self.font_box.currentText())
+        odd = forms.odd_letters(self._form(), self._values(), self.font_box.currentText())
         return "\n".join(f"현재 글꼴로는 '{lb}' 항목에 있는 일부 문자({' '.join(cs[:8])})를 표시할 수 없습니다." for lb, cs in odd[:5]) + "\n다른 글꼴을 선택하거나 해당 문자를 바꾸세요." if odd else str(e)
 
     def _done(self):
@@ -937,6 +1018,10 @@ class NewDocument(Dialog):
             id, w = self.form["id"], self.words.value()
             words = {k: x for k, x in self.store.get("form_words", {}).items() if k != id}
             self.store.set("form_words", {**words, id: w} if w else words)
+            rows = {k: x for k, x in self.store.get("form_rows", {}).items() if k != id}
+            names = [{**r, "value": ""} for r in self._rows() if r["label"].strip()]
+            if names or len(rows) < len(self.store.get("form_rows", {})):
+                self.store.set("form_rows", {**rows, id: names} if names else rows)
 
     def _file(self):
         s = re.sub(r"\s+", " ", re.sub(r'[\\/:*?"<>|]', " ", self.name.text()))  # Characters not allowed in file names
@@ -982,14 +1067,14 @@ class NewDocument(Dialog):
         else:  # The only images that go into a form are stamps
             items = []
             for k, (one, _) in png.items():  # With two stamps, build with one at a time to learn which image is where
-                with FZ, engine.opened(data if len(png) == 1 else forms.make(self.form, self._values(), self.font_box.currentText(), {k: png[k]}, mm, False, self.words.value())) as d:
+                with FZ, engine.opened(data if len(png) == 1 else forms.make(self._form(), self._values(), self.font_box.currentText(), {k: png[k]}, mm, False, self.words.value())) as d:
                     items += [engine.Picture(p.number, x0, y0, x1 - x0, y1 - y0, one, stamp=True) for p in d for x0, y0, x1, y1 in (i["bbox"] for i in p.get_image_info())]
-        return self._make(values=self._values()), items
+        return self._make(values={**self._values(), "_도장": [*png]}), items
 
     def _save_blank(self):
         """A blank form that can be printed and filled by hand."""
         try:
-            data = self._make(values={**forms.blank_values(self.form, self.vault), **{k: v for k, v in self._look().items() if k == "_결재"}})
+            data = self._make(values={**forms.blank_values(self.form, self.vault), **(self.adder.blank() if self.adder else {}), **{k: v for k, v in self._look().items() if k == "_결재"}})
         except EditError as e:
             return warn(self, str(e))
         path = self._ask_path(self.form["name"] + "_빈 양식")
@@ -1008,11 +1093,11 @@ class NewDocument(Dialog):
 
     def _many(self):
         self.fields.commit()
-        d = Many(self, self.form, self._values(), self.font_box.currentText(), *self._seals(), self.words.value())
+        d = Many(self, self._form(), self._values(), self.font_box.currentText(), *self._seals(), self.words.value())
         d.exec()
         f = self.fields
         for k in sorted(d.typed, key=lambda k: k not in f.told):  # Common values typed in the roster window stay on the new document screen too. If the name changed, clear the previous person's info first
-            f.put(k, d.v[k])
+            self.adder.put(k, d.v[k]) if k not in f.w else f.put(k, d.v[k])
             if k in f.by and f.by[k] != f._called(k):
                 f.fill_person(k)
         d.deleteLater()

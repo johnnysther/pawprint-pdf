@@ -240,8 +240,8 @@ def checklist(m):
     full = m.W - 2 * m.x0
     more = [i for i in (1, 2, 3) if m.v.get("_빈 양식") or any(r[i] for r in m.v["점검 항목"])]
     names, wide = m.cols["점검 항목"], {1: 74, 2: 74, 3: 110}
-    ws = [34, 28, full - 62 - sum(wide[i] for i in more)] + [wide[i] for i in more]
-    head = [m.w("확인"), "", m.w("점검 항목")] + [m.w(names[i][0]) for i in more]
+    ws = [34, 32, full - 66 - sum(wide[i] for i in more)] + [wide[i] for i in more]
+    head = [m.w("확인"), m.w("번호"), m.w("점검 항목")] + [m.w(names[i][0]) for i in more]
     n = 0
 
     def line(vals, top=False, box=True):

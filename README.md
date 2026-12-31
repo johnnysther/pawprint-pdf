@@ -37,9 +37,13 @@ Click a line and type. You can change the font, size and color while you're ther
 
 Images that are already in the PDF work the same way. Click one to drag it to a new spot, resize or rotate it, swap it out, delete it, or save it to a file. Pawprint compares the page before and after the edit. If anything else on the page would change, it cancels the edit and lets you know.
 
+### Tables
+
+Right-click a table and choose **Edit Table** to insert or delete rows, columns and cells. A new row gets the same borders, shading and font as the row next to it, and the content below moves down to make room. If the change could damage the page, Pawprint leaves the page alone and tells you why.
+
 ### Markup, forms and signatures
 
-Add text, images, shapes, check marks, highlights, underlines, strikethroughs, notes and pen strokes. Fill in forms. Draw your signature with a mouse or a pen. Undo works on all of it, and your original file is never overwritten.
+Add text, images, shapes, check marks, highlights, underlines, strikethroughs, notes and pen strokes. Fill in forms. Draw your signature with a mouse or a pen. To erase a highlight, drag over it in the opposite direction. Undo works on all of it, and your original file is never overwritten.
 
 ## Converting and organizing
 
@@ -102,7 +106,7 @@ With the 569-page file open, Pawprint used 257 MB of memory and Edge used 393 MB
 
 Set the language to Korean and you also get:
 
-- **156 templates** for offices, courts, schools, churches and home, each with a filled-in example. There are employment contracts, pay slips, quotes that calculate their own totals, nameplates, binder labels and more.
+- **156 templates** for offices, courts, schools, churches and home, each with a filled-in example. You can drag things around on the page to reposition them. There are employment contracts, pay slips, quotes that calculate their own totals, nameplates, binder labels and more.
 - **ID card copies.** Take a photo of an ID card, and Pawprint straightens it and places it on an A4 page at actual size. It also covers the second half of the resident registration number.
 - **Your own forms.** Import a form your company uses, in HWP, Word, Excel or PDF, and Pawprint turns the blanks into fillable fields.
 - **Bulk PDFs from Excel.** Put one person per row and get one PDF for each.
@@ -116,7 +120,7 @@ Contracts and consent forms are a starting point, not legal advice.
 
 - You need Hancom Office to open HWP files, and Microsoft Office to open Word, Excel or PowerPoint files. You don't need either one to export.
 - Unsaved work can be recovered after a crash.
-- Version 5.0 passes 9,835 automated tests. I also run it against about 1,200 troublesome PDFs, most of them from other PDF projects' bug reports. Badly damaged files can still be slow or fail to open.
+- Version 5.1 passes 10,657 of 10,658 automated tests. The one that fails is OCR misreading a small digit in a blurry scan. I also run it against about 1,200 troublesome PDFs, most of them from other PDF projects' bug reports. Badly damaged files can still be slow or fail to open.
 
 ## Running from source
 

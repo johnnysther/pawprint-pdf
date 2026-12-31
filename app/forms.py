@@ -259,8 +259,14 @@ class _Page:
                 cx, cy = 2 * self.turned[0] - cx, 2 * self.turned[1] - cy
             self.late = getattr(self, "late", []) + [(self.page.number, fitz.Rect(cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2), png, 180 if self.turned else 0)]
 
+    def stamped(self, key="도장"):
+        """Whether a stamp goes on this cell, even if its image is laid over the document separately."""
+        return key in self.v.get("_도장", ()) or bool((self.stamp.get(key) or (None,))[0] if isinstance(self.stamp, dict) else self.stamp)
+
     def finish(self):
         small = {k: fonts.small(c, *k) for k, c in self.chars.items() if c}
+        for n, r, png, turned in getattr(self, "late", []):  # Before the text, so that what is printed shows through the ink as on paper
+            self.doc[n].insert_image(r, stream=png, keep_proportion=False, rotate=turned)
         for n, page in enumerate(self.doc):
             by, count = {}, 0
             for op in self.ops:
@@ -269,8 +275,6 @@ class _Page:
                     by.setdefault((*op[6:], count // 300), fitz.TextWriter(page.rect)).append((op[1], op[2]), op[3], small[op[5]], op[4])
             for (color, turned, _), tw in by.items():  # A writer gets slower the more it holds, so there are several
                 tw.write_text(page, color=color, morph=turned and (fitz.Point(turned[0]), fitz.Matrix(turned[1])))
-        for n, r, png, turned in getattr(self, "late", []):
-            self.doc[n].insert_image(r, stream=png, keep_proportion=False, rotate=turned)
         with self.doc:
             return dump(self.doc)
 
@@ -332,7 +336,7 @@ class _Maker(_Page):
             k["size"] = pieces.paper(form, clean(values))
         super().__init__(wide=bool(form.get("wide")), court=bool(form.get("court")), **k)
         self.form, self.v, self.sums, self.sum, self.vat = form, clean(values), {}, 0, 0
-        self.words, self.said = clean(words or {}), {}  # Wording edited by the user, and wording printed in this document {original wording: written wording}
+        self.words, self.said = clean({**(words or {}), **form.get("own words", {})}), {}  # Wording edited by the user, and wording printed in this document {original wording: written wording}
         self.hanja = values.get("_금액", "")
         self.v = {"근무기간": "", "근속기간": "", "합계": "", "합계한글": "", **self.v}
         self.cols = {f.key: f.cols for f in form["fields"] if f.kind == "items"}
@@ -375,6 +379,9 @@ class _Maker(_Page):
         rate = v.get("이자율") or ""
         free = re.search("무이자|없음", rate) or (n := re.findall(r"\d+(?:\.\d+)?", rate)) and not any(map(float, n))  # 0% per year is also interest-free
         v["이자"] = "1" if v.get("_빈 양식") or rate and not free else ""
+
+    def begin(self, b):
+        """Called before each block. Used only where its parts are moved."""
 
     def on(self, cond):
         """Whether the condition holds. A field name alone means filled in, with ! means empty, 'field=value' means that value was selected. Joined with &, all must hold."""
@@ -431,6 +438,14 @@ class _Maker(_Page):
             got = [(x.strip(), x.strip() == self.v.get(s)) for x in hint.split(",") if x.strip()]
         return "\x1f".join(("■ " if on and not blank else "□ ") + self.w(x) for x, on in got)
 
+    def signed_by(self, size, stamp=True):
+        """Mark after a name, the width set aside for it and where it starts in that width. With a stamp it is the short one, which fits inside the stamp."""
+        s, on = "(서명 또는 인)", stamp and self.stamped()
+        s = self.w("(인)" if on and s not in self.words else s)
+        w = self.width(s, size)
+        room = max(w, 46 if on else 0)
+        return s, room, (room - w) / 2
+
     def b_title(self, s, size=22):
         s = self.t(s)
         if not s:
@@ -464,6 +479,9 @@ class _Maker(_Page):
                 h += 26
             elif b[0] == "signers":
                 h += sum(12 + 18 * len(self.rows(x, self.W - 2 * M - 70, 12)) for x in self.signers(b[1])) or 60
+                signed = True
+            elif b[0] == "firm":
+                h += self.firm_h(b[1])
                 signed = True
             elif b[0] in ("me", "sign", "both", "parties"):
                 h += 64 if b[0] == "me" else self.sign_h(b[1]) if b[0] == "sign" else self.both_h(b[1]) if b[0] == "both" else self.parties_h(b[1])
@@ -586,14 +604,57 @@ class _Maker(_Page):
             z = self.within(s, 13, self.W - 2 * (side + 6 + self.width(seal, 13)), True)
             w = self.width(s, z, True)
             x = (self.W - w) / 2
+            self.lead = name
             self.put(x, self.y + (13 - z) * .7, s, z, True)
             at = max(x + w + 20, (self.W + self.width(self.t(org), 14, True)) / 2 + 4)  # So a stamp beside a short name does not cover the company name
             at = min(at, self.W - side - self.width(seal, 13))  # So a long company name does not run off the paper
             self.put(at, self.y, seal, 13)
             self.put_stamp(at + self.width(seal, 13) / 2, self.y + 8, key)
             self.y += 26
+            self.lead = ""
         else:  # A stamp must be possible even with the representative left empty
             self.put_stamp(self.W / 2 + 70, self.y - 10, key)
+
+    def firm_rows(self, rows):
+        """[(label, lines of the value, field)] and the widths of the label and the value. Rows with nothing entered are left out, except the person who
+        stamps and on a blank form."""
+        got = [(self.t(lb) if "{" in lb else self.w(lb), self.t(k).strip(), k) for lb, k in rows]
+        got = [x for x in got if x[1] or x[2] == rows[-1][1] or self.v.get("_빈 양식")]
+        lw = min(150, max(self.width(x[0], 12) for x in got))
+        most = self.W - 2 * M - lw - 30
+        got = [(lb, self.rows(v, most, 12) or [""], k) for lb, v, k in got]
+        return got, lw, max(self.width(r, 12) for _, rs, _ in got for r in rs)
+
+    def firm_h(self, rows):
+        return sum(20 * len(rs) + 6 for _, rs, _ in self.firm_rows(rows)[0]) + 12
+
+    def b_firm(self, rows, seal, key="도장"):
+        """Company details in aligned rows under the date. The last row is the person who stamps, with the mark for the stamp behind the name."""
+        got, lw, vw = self.firm_rows(rows)
+        self.room(self.firm_h(rows))
+        seal, size = self.w(self.t(seal) or "(인)"), 10 if self.stamped(key) else 12  # Under a stamp it is small enough to show inside
+        sw = self.width(seal, size)
+        x = max(M, min((self.W - max(vw, 190) - lw - 24) / 2, self.W - M - lw - 24 - vw))
+        for i, (lb, rs, self.lead) in enumerate(got):  # lead tells whose row it is when parts are moved
+            self.y += 12 if i == len(got) - 1 else 0  # So the stamp does not cover the line above
+            gap = (lw - self.width(lb, 12)) / max(1, len(lb) - 1) if len(lb) > 1 and re.fullmatch("[가-힣]+", lb) else 0  # Korean labels are spread to one width
+            at = x
+            for c in lb if gap else [lb]:
+                z = 12 if gap else self.within(lb, 12, lw)
+                self.put(at, self.y + (12 - z) * .7, c, z)
+                at += self.width(c, 12) + gap
+            self.put(x + lw + 8, self.y, ":", 12)
+            if i == len(got) - 1:  # The name of the person, spaced as on other papers
+                rs = [" ".join(rs[0]) if len(rs) == 1 and re.fullmatch("[가-힣]{2,4}", rs[0]) else r for r in rs]
+            for r in rs:
+                self.put(x + lw + 24, self.y, r, 12)
+                self.y += 20
+            if i == len(got) - 1:
+                at = min(max(x + lw + 24 + self.width(rs[-1], 12) + 28, x + lw + 106), self.W - M - sw)
+                self.put(at, self.y - 20 + (12 - size) * .7, seal, size)
+                self.put_stamp(at + sw / 2, self.y - 13, key)
+            self.y += 6
+        self.lead = ""
 
     def b_seals(self, keys, high=140):
         """Large cell for stamping. Without a chosen image it is left empty for stamping by hand."""
@@ -611,20 +672,21 @@ class _Maker(_Page):
         self.center(self.t(when), 12.5)
         self.y += 18
         s = f"{self.w(role)}  {self.t(name).strip() or ' ' * 18}"
-        tail = self.w("(서명 또는 인)")
-        tw = self.width(tail, 10.5)
+        tail, tw, off = self.signed_by(10.5, not getattr(self, "signed", False))
         z = self.within(s, 12.5, self.W - 96 - tw)
         w = self.width(s, z)
         x = (self.W - w - 16 - tw) / 2
+        self.lead = name
         self.put(x, self.y + (12.5 - z) * .7, s, z)
-        self.put(x + w + 16, self.y + 1.5, tail, 10.5)
+        self.put(x + w + 16 + off, self.y + 1.5, tail, 10.5)
+        self.lead = ""
         if not getattr(self, "signed", False):  # When two people sign, as on a portrait rights consent form, stamp only beside the first
             self.put_stamp(x + w + 16 + tw / 2, self.y + 7)
         self.signed = True
         self.y += 26
 
     def ask_h(self, s):
-        return 17 * len(self.rows(self.w(s), self.W - 2 * M, 10)) + 50
+        return 17 * len(self.rows(self.w(s), self.W - 2 * M, 10)) + 58
 
     def b_ask(self, s, when, role, name, seal=True):
         """Sentence with the date and signature right under it, for papers on which two people sign one after the other."""
@@ -633,12 +695,14 @@ class _Maker(_Page):
             self.put(M, self.y, r, 10)
             self.y += 17
         self.right(self.t(when), 10.5)
-        tail = self.w("(서명 또는 인)")
-        tw = self.width(tail, 10)
+        self.y += 8  # So the stamp does not cover the date
+        tail, tw, off = self.signed_by(10, seal)
         who = f"{self.w(role)}   {self.t(name).strip() or ' ' * 18}"
         size = self.within(who, 11.5, self.W - 2 * M - tw - 14)
+        self.lead = name
         self.put(self.W - M - tw - 14 - self.width(who, size), self.y, who, size)
-        self.put(self.W - M - tw, self.y + 1, tail, 10)
+        self.put(self.W - M - tw + off, self.y + 1, tail, 10)
+        self.lead = ""
         if seal:
             self.put_stamp(self.W - M - tw / 2, self.y + 7)
         self.y += 30
@@ -684,7 +748,7 @@ class _Maker(_Page):
 
     def b_pair(self, to, *left):
         """Recipient on the left, sending company's information on the right."""
-        y, mid = self.y, self.W / 2 - 14
+        y, mid, self.lead = self.y, self.W / 2 - 14, to
         name = self.t(to)
         rs = self.rows(f"{name}  {honor(name)}".strip(), mid - M - 10, 13, True)
         for i, r in enumerate(rs):
@@ -698,7 +762,7 @@ class _Maker(_Page):
                 for r in self.rows(self.t(k), mid - M - 10 - x, 10):
                     self.put(M + x, yy, r, 10)
                     yy += 17
-        self.y = y
+        self.y, self.lead = y, ""
         x0, x1, lw, tail = mid, self.W - M, 72, self.words.get("(인)", "(인)")
         size = self.shrink(tail, 9.5, 90, 1)
         seal = max(32, self.width(tail, size) + 12)  # Width for writing the seal mark beside the representative's name
@@ -770,7 +834,7 @@ class _Maker(_Page):
             for i, v in enumerate(r):
                 self.rect(xs[i], self.y, xs[i + 1], self.y + h)
                 k = cols[i][2]
-                self.cell(xs[i], self.y, xs[i + 1], self.y + h, str(v), 9.5, align="center" if k in ("중", "율") or k == "글" and i > 2 and not opt.get("left") else "left" if k == "글" else "right", pad=6)
+                self.cell(xs[i], self.y, xs[i + 1], self.y + h, str(v), 9.5, align="right" if cols[i][0] in opt.get("right", ()) else "center" if k in ("중", "율") or k == "글" and i > 2 and not opt.get("left") else "left" if k == "글" else "right", pad=6)
             self.y += h
         if not opt.get("total", True):
             return
@@ -823,6 +887,7 @@ class _Maker(_Page):
         gap *= .4 + .6 * self.k
         lines = s.replace("\r", "").split("\n")
         i, x1, steps = 0, self.W - M, []
+        tens = max([self.width(m[2] + " ", size) + 2 for m in map(_MARK.match, lines) if m and m[2] and m[2][0].isdigit()] or [0])  # So 9. and 10. start their text at the same place
         while i < len(lines):
             ln = lines[i]
             if "\t" in ln:
@@ -845,7 +910,7 @@ class _Maker(_Page):
                 dent, body, x0 = 0, ln, M
                 if m:
                     mark = "-" if m[1] else m[2]
-                    dent, body = max(12, self.width(mark + " ", size) + 2), ln[m.end():]
+                    dent, body = max(12, tens if mark[0].isdigit() else 0, self.width(mark + " ", size) + 2), ln[m.end():]
                     kind = "-" if m[1] else ("1" if mark[0].isdigit() else "가") + mark[-1]  # If another numbering appears, like ga. under 1., indent one level
                     steps = steps[:steps.index(kind) + 1] if kind in steps else [*steps, kind]
                     x0 = M + 14 * (len(steps) - 1)
@@ -997,9 +1062,10 @@ class _Maker(_Page):
                     self.put(M + 96, self.y, r, 13)
                     self.y += 24
                 self.y += 4
-        self.y += 10
-        self.line(M, self.y, self.W - M, self.y, .7)
-        self.y += 20
+        if when or any(self.t(k) for k in ("장소", "대상", "준비물", "회비", "신청 및 문의")):
+            self.y += 10
+            self.line(M, self.y, self.W - M, self.y, .7)
+            self.y += 20
         self.flow(self.t("안내 내용"), 12, 1.85)
         self.host(110)
 
@@ -1083,7 +1149,7 @@ class _Maker(_Page):
             need, s = r if isinstance(r, tuple) else ("", r)
             if need and not self.on(need):
                 continue
-            s = self.gaps(s)
+            own, s = s, self.gaps(s)
             if not s.strip():
                 continue
             if s.startswith("- "):
@@ -1091,18 +1157,19 @@ class _Maker(_Page):
                 more = [x.strip() for x in s[2:].split("\n") if x.strip()]
                 cut = re.match(r"(.{1,20}?): (.+)", more[0])
                 if len(more) > 1 and cut:  # Fields entered on several lines are split into 1), 2)
-                    lines.append((0, "가나다라마바사아자차카타파하"[(k - 1) % 14] + ". ", M + 16, cut[1]))
-                    lines += [(0, f"{i}) ", M + 32, x) for i, x in enumerate([cut[2]] + more[1:], 1)]
+                    lines.append((0, "가나다라마바사아자차카타파하"[(k - 1) % 14] + ". ", M + 16, cut[1], own))
+                    lines += [(0, f"{i}) ", M + 32, x, own) for i, x in enumerate([cut[2]] + more[1:], 1)]
                 else:
-                    lines.append((0, "가나다라마바사아자차카타파하"[(k - 1) % 14] + ". ", M + 16, "\n".join(more)))
+                    lines.append((0, "가나다라마바사아자차카타파하"[(k - 1) % 14] + ". ", M + 16, "\n".join(more), own))
             else:
                 n, k = n + 1, 0
-                lines.append((4 if n > 1 else 0, f"{n}. ", M, s))
+                lines.append((4 if n > 1 else 0, f"{n}. ", M, s, own))
         if lines and not self.t("붙임").strip():  # Without attachments, mark the end after the last line of the body
-            lines[-1] = (*lines[-1][:3], lines[-1][3].rstrip() + self.close())
-        for gap, mark, x, s in lines:
+            lines[-1] = (*lines[-1][:3], lines[-1][3].rstrip() + self.close(), lines[-1][4])
+        for gap, mark, x, s, self.lead in lines:
             self.y += gap
             self.para(mark + s, size, 1.75, x, self.width(mark, size))
+        self.lead = ""
 
     def b_sides(self, groups):
         """Table with categories grouped vertically on the left. Used in powers of attorney and employment contracts."""
@@ -1188,15 +1255,15 @@ class _Maker(_Page):
         year = [self.w("연 지급액")] + [f"{digits(r[1]) * 12:,}" if digits(r[1]) else "" for r in rows]
         w = (self.W - 2 * M - 10 - w0) / (len(names) - 1)
         wide = max(self.width(v, 9.5, True) for line in (month, year) for v in line[1:])
-        size = max(6, min(9.5, 9.5 * (w - 7) / wide)) if wide else 9.5
+        size = max(6, min(9.5, 9.5 * (w - 13) / wide)) if wide else 9.5
         self.room(100)
         for i, line in enumerate((names, month, year)):
-            h = max(self.cell_h(v, w, size, 3, 23) for v in line)
+            h = max(self.cell_h(v, w, size, 6 if i and j else 3, 23) for j, v in enumerate(line))
             x = M + 10
             for j, v in enumerate(line):
                 ww = w if j else w0
                 self.rect(x, self.y, x + ww, self.y + h, GRAY if not i or not j else None)
-                self.cell(x, self.y, x + ww, self.y + h, v, size if j else 9.5, not i or not j, "center" if not i or not j else "right", 3)
+                self.cell(x, self.y, x + ww, self.y + h, v, size if j else 9.5, not i or not j, "center" if not i or not j else "right", 6 if i and j else 3)
                 x += ww
             self.y += h
         x, mid = M + 10, (M + 10 + self.W - M) / 2
@@ -1302,6 +1369,7 @@ class _Maker(_Page):
         w0, x0 = 66, M + 10
         w = (self.W - M - x0 - w0) / len(days)
         table = [["", *(f"{r[0]}요일" if len(r[0]) == 1 else r[0] for r in days)]] + [[self.w(s), *(r[i] for r in days)] for s, i in (("근로시간", 4), ("시업", 1), ("종업", 2), ("휴게시간", 3))]
+        table = [[re.sub(r"\s*~\s*", " ~\n", s, count=1) if j and "~" in s and self.width(s, 9) > w - 4 else s for j, s in enumerate(line)] for line in table]  # A time range too long for one line is broken after the ~
         hs = [max(self.cell_h(s, w if j else w0, 9, 2, 19) for j, s in enumerate(line)) for line in table]
         self.y += 3
         self.room(sum(hs))
@@ -1403,14 +1471,14 @@ class _Maker(_Page):
 
     def b_settle(self, key):
         """Amount left after subtracting the advance payment."""
-        paid, used = digits(self.v.get(key)) or 0, self.sum
+        paid, used, some = digits(self.v.get(key)) or 0, self.sum, self.sum or digits(self.v.get(key)) is not None
         w = (self.W - 2 * M) / 6
         self.room(40)
         self.y += 10
         rest = used - paid
         for i, v in enumerate(("선지급금", f"{paid:,}", "사용 금액", f"{used:,}", "추가 지급액" if rest >= 0 else "반납액", f"{abs(rest):,}")):
             self.rect(M + i * w, self.y, M + (i + 1) * w, self.y + 26, None if i % 2 else GRAY)
-            self.cell(M + i * w, self.y, M + (i + 1) * w, self.y + 26, v if i % 2 else self.w(v), 9.5, True, "right" if i % 2 else "center", 6)
+            self.cell(M + i * w, self.y, M + (i + 1) * w, self.y + 26, (v if some else "") if i % 2 else self.w(v), 9.5, True, "right" if i % 2 else "center", 6)
         self.y += 26
 
     def b_pay(self):
@@ -1723,6 +1791,7 @@ class _Maker(_Page):
         self.y = max(self.y, self.H - 56 - foot - 62)
         if name:
             w = self.width(name, 20, True)
+            self.lead = "발신 명의"
             self.put((self.W - w) / 2, self.y, name, 20, True)
             self.put_stamp((self.W + w) / 2 - 4, self.y + 14)
         else:
@@ -1731,19 +1800,23 @@ class _Maker(_Page):
         self.page.draw_rect(fitz.Rect(M, self.y, self.W - M, self.y + 3.5), color=None, fill=(.6, .6, .6))
         self.y += 12
         for i, (rs, size) in enumerate(people):
+            self.lead = ("기안자", "검토자", "결재권자")[i]
             for j, r in enumerate(rs):
                 self.put(M + i * third, self.y + j * 14, r, size)
         self.y += 30 + more
         for rs in (helped, sent):
+            self.lead = "협조자" if rs is helped else "시행 번호"
             for i, r in enumerate(rs):
                 self.y += 14 if i else 0
                 self.put(M, self.y, r, 10)
             if rs is sent:
                 self.put(x_got, self.y, got, s_got)
             self.y += 19
+        self.lead = "주소"
         for r in last:
             self.put(M, self.y, r, 9.5)
             self.y += 15
+        self.lead = ""
 
     # ---------- Events ----------
     def when(self):
@@ -1763,7 +1836,8 @@ class _Maker(_Page):
         line = 21 * (.4 + .6 * self.k)  # if it runs slightly over one sheet, tighten the line spacing to fit one sheet
         for a, b, c in self.v["순서"]:
             left, right = self.rows(a, 150 if b else 170, 13.5, True), self.rows(c, 110, 12)
-            mid = self.rows(b, self.W - 2 * M - 310, 12)
+            sides = max([self.width(r, 13.5, True) + 12 for r in left] + [self.width(r, 12) for r in right] + [100])  # The middle is as wide as what stands beside it leaves
+            mid = self.rows(b, self.W - 2 * M - 2 * (sides + 16), 12)
             h = max(len(left), len(right), len(mid)) * line + 12 * self.k
             self.room(h)
             for rs, x, size, bold, al in ((left, M + 6, 13.5, True, 0), (mid, self.W / 2 + 6, 12, False, .5), (right, self.W - M - 6, 12, False, 1)):
@@ -1869,6 +1943,8 @@ class _Maker(_Page):
         s, blank = self.t(key).strip("\n"), self.v.get("_빈 양식")
         if not s.strip() and not blank:
             return
+        if not blank and s.strip() == "위 입증방법 각 1통" and "입증방법" in self.v and not self.v["입증방법"].strip():  # Nothing above that it could refer to
+            return
         title = self.w(title)
         self.y += 18
         self.room(90)
@@ -1894,11 +1970,12 @@ class _Maker(_Page):
         self.line(M, self.y, self.W - M, self.y, 1.4)
         self.y += 7
         left, right = self.t("문서번호"), self.t("문의: {담당자}") if self.t("담당자") else ""
-        size = self.within(f"{left}    {right}", 10, self.W - 2 * M)
-        self.put(M, self.y, left, size)
-        self.put(self.W - M - self.width(right, size), self.y, right, size)
-        self.y += 20
-        self.line(M, self.y, self.W - M, self.y, .6)
+        if left or right:
+            size = self.within(f"{left}    {right}", 10, self.W - 2 * M)
+            self.put(M, self.y, left, size)
+            self.put(self.W - M - self.width(right, size), self.y, right, size)
+            self.y += 20
+            self.line(M, self.y, self.W - M, self.y, .6)
         self.y += 22
         self.center(self.t("제목"), 16, True, 1.5)
         self.y += 14
@@ -1930,7 +2007,7 @@ class _Maker(_Page):
 
     def reply_h(self):
         rows, picks = self.reply_rows()
-        return 20 + 34 + 18 * len(rows) + 22 * len(picks) + 90
+        return 20 + 34 + 18 * len(rows) + 22 * len(picks) + 104
 
     def b_reply(self):
         """Slip at the bottom of a letter from school that parents fill in, cut off and send back."""
@@ -1953,6 +2030,7 @@ class _Maker(_Page):
         s = self.w("(      )학년  (      )반  (      )번    학생 이름                         보호자                         (서명)")
         size = self.shrink(s, 11, self.W - 2 * M, 1)
         self.center(s, size, False, 2)
+        self.y += 14
         self.center(self.t("{학교명}장 귀하"), 12.5, True, 1.8)
 
     def b_bodies(self, key):
@@ -2073,8 +2151,7 @@ class _Maker(_Page):
             self.center(self.t("위와 같이 영수하였음을 증명합니다."), 11.5, False, 1.6, x, x + w)
             self.y += 8
             self.center(self.t("발급일"), 11, False, 1.6, x, x + w)
-            tail = self.w("(서명 또는 인)")
-            tw = self.width(tail, 10)
+            tail, tw, off = self.signed_by(10)
             rs = self.rows(self.t("학원명"), w - 24, 12, True)
             who = self.t("학원설립·운영자, 교습자 또는 개인과외교습자  {대표자}")
             size = self.shrink(who, 10.5, w - 28 - tw, 2, 5.5)
@@ -2086,7 +2163,7 @@ class _Maker(_Page):
             for r in names:
                 self.put(x + 12, self.y, r, size)
                 self.y += size * 1.4
-            self.put(x + w - 12 - tw, self.y - size * 1.4, tail, 10)
+            self.put(x + w - 12 - tw + off, self.y - size * 1.4, tail, 10)
             self.put_stamp(x + w - 12 - tw / 2, self.y - size * .8, most=48)
         if rest:
             self.y = low + 16
@@ -2549,8 +2626,8 @@ def make(form, values, font="맑은 고딕", stamp=None, mm=18, quick=False, wor
 
 
 _MARK = re.compile(r"\s*(?:([-*•])|(\d{1,2}[.)]|[가-하][.)]))\s+")
-_TAIL = {"gap", "to", "text", "para", "honor", "me", "ask", "given", "sign", "both", "parties", "signers", "close"}
-_SIGN = ("me", "ask", "sign", "both", "parties", "signers")
+_TAIL = {"gap", "to", "text", "para", "honor", "me", "ask", "given", "sign", "firm", "both", "parties", "signers", "close"}
+_SIGN = ("me", "ask", "sign", "firm", "both", "parties", "signers")
 
 
 def _seal_at(blocks, at):
@@ -2564,7 +2641,10 @@ def _seal_at(blocks, at):
 
 
 def _draw(form, values, font, stamp, mm, words=None, k=1, cut=None):
-    m = _Maker(form, values, words, font=font, stamp=stamp, mm=mm)
+    kind = _Maker
+    if "place" in form:  # Parts of the form were moved
+        from .placing import Maker as kind
+    m = kind(form, values, words, font=font, stamp=stamp, mm=mm)
     m.k, m.cut = k, cut or {}
     blocks = [b[2] if b[0] == "if" else b for b in form["blocks"] if b[0] != "if" or m.on(b[1])]
     at = len(blocks)
@@ -2581,7 +2661,9 @@ def _draw(form, values, font, stamp, mm, words=None, k=1, cut=None):
             m.y = max(m.y + 20 * m.k, m.low - m.ending([x for x in blocks[n:] if x[0] != "to"]) - (24 if m.frame is not None else 14))
         if seal <= n < seal + 3 and b[0] in ("gap", "to") and all(x[0] in ("gap", "to") for x in blocks[seal:n + 1]):
             continue
+        m.begin(b)
         getattr(m, "b_" + b[0])(*b[1:])
+    m.begin(None)
     m.end = m.page.number
     if form.get("court") or form.get("numbered"):  # Papers of several pages that are handed in carry page numbers
         m.numbers()

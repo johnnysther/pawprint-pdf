@@ -1144,6 +1144,31 @@ def snip(b):
     board.clear()
 
 
+@more("표 편집")
+def printed_table(b):
+    """A row goes into a printed table, what is typed lands in it, and one undo takes the row back."""
+    from . import forms, gridedit, samples
+    from .engine import opened
+    from .ui import gridwork
+    f = next(x for x in forms.FORMS if x["id"] == "seal")
+    b.open(forms.make(f, samples.values(f)))
+    old = b.w.doc.data
+    b.call(lambda: b.w._safe(lambda: gridwork.apply(b.w, 0, (300, 330), "row_below")))
+    ed = b.view.editor
+    assert ed, "새 셀에 입력창이 열리지 않았습니다."
+    ed.setPlainText("새 항목")
+    ed.finish()
+    data = b.w.doc.data
+    with opened(old) as x, opened(data) as y:
+        assert sorted(x[0].get_text().split()) == sorted(y[0].get_text().split()), "표를 편집한 뒤 텍스트가 바뀌었습니다."
+    assert sum(t.rows for t in gridedit.look(data, 0)) == sum(t.rows for t in gridedit.look(old, 0)) + 1
+    out = b.save()
+    assert "새항목" in out.text(0)
+    b.do("undo")
+    b.do("undo")
+    assert b.w.doc.data == old
+
+
 @more("문서 탭")
 def tabs(b):
     """Switching tabs, each document keeps its redactions, added text and current page, and only the closed tab disappears."""

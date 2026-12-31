@@ -520,6 +520,7 @@ class Editor(QPlainTextEdit):
     done = Signal(str, bool)  # text written, whether to go to the next field
     spot = None  # (page, x, y) position in the document
     bar = None  # StyleBar when the look of the line can be changed
+    keys = None  # Function given each key first. True if it used the key
 
     def __init__(self, view, one_line):
         super().__init__(view.viewport())
@@ -546,6 +547,8 @@ class Editor(QPlainTextEdit):
             self.deleteLater()
 
     def keyPressEvent(self, e):
+        if self.keys and self.keys(e):
+            return
         if e.key() == Qt.Key_Escape:
             return self.finish(False)
         if e.key() == Qt.Key_Tab:
@@ -697,6 +700,7 @@ class PdfView(QGraphicsView):
         self.chars, self.sel, self.drag, self.temp, self.ghost, self.hot = {}, None, None, None, None, None
         self.look = {"font": fonts.home(), "size": 11.0, "color": "#000000", "bold": False}
         self.match_near, self.brush = True, None  # whether inserted text takes the look of the text around it, the look being copied to other text
+        self.rub, self.lift = ((), ()), None  # Strokes hidden and shown while clearing, and the function that takes saved ones out of the page
         self.pen, self.marker = {"color": "#d92d20", "width": 1.5, "kind": "", "shape": "rect", "fill": "", "alpha": 1.0}, {"color": "#ffd400", "width": 12.0}
         self.sign = {"kind": "V", "size": 13.0, "color": "#000000"}  # check, O and X marks
         self.last_cover, self.batch = "", set()  # unique id of the last covered area, and of all covered together with it
@@ -1444,6 +1448,7 @@ class PdfView(QGraphicsView):
         if self.pic and (self.pic.grip or back):
             self.pic.reset()
         self.drag, t, self.temp = None, self.temp, None
+        self._end_rub()
         if t:
             self.scene().removeItem(t)
         if self.scene().mouseGrabberItem():
@@ -1466,11 +1471,12 @@ class PdfView(QGraphicsView):
         if kind == "crop":
             return
         m = t.m
+        self._end_rub()
         self.scene().removeItem(t)
         if kind in ("pen", "marker"):
             if math.dist(m.points[0], m.points[-1]) > (4 if m.kind else 1) or len(m.points) > 3:
                 m.points = thin(m.points)
-                self.add([m], select=False)
+                self.put_lit([m]) if m.marker else self.add([m], select=False)
         elif m.w > 3 and m.h > 3:
             if kind == "mask":
                 self.mask_over([m])
@@ -1535,6 +1541,47 @@ class PdfView(QGraphicsView):
             self.show_items()
             raise
         self.changed.emit()
+
+    def put_lit(self, ms, toggle=False):
+        """Draw highlighter strokes. Over earlier ones they clear when drawn the other way, and never add up to a darker colour. With toggle, they also clear when all of
+        it was highlighted already."""
+        from .. import lit
+        if not ms:
+            return
+        n, old = ms[0].page, []
+        if self.lift and any(map(lit.flat, ms)):  # Strokes saved into the page earlier take part too
+            with FZ:
+                old = [w for w in lit.written(self.fdoc[n]) if any(lit._under(w[0], m) for m in ms)]
+        old = [] if old and not self.lift(n, [w[1] for w in old]) else old
+        if not old:
+            self.doc.push()
+        items = [*(w[0] for w in old), *self.doc.items]  # What was in the page lies below everything
+        for m in toggle and lit.again(items, ms) or ms:
+            items = lit.draw(items, m)
+        self.doc.items = items
+        self.show_items()
+        self.changed.emit()
+
+    def _show_rub(self):
+        """While dragging back over highlighter strokes, show them already shortened."""
+        from .. import lit
+        m = self.temp.m
+        gone = lit.rubbed([i for i in self.doc.items if i.page == m.page], m)
+        kept = [i for i in lit.draw(gone, m) if i is not m] if gone else []
+        self._end_rub()
+        if gone:
+            page = self.pages[m.page]
+            self.rub = [o for o in self.overlays() if any(o.m is i for i in gone)], [Overlay(i, self, page) for i in kept]
+            for o in self.rub[0]:
+                o.setVisible(False)
+        self.temp.setVisible(not gone)
+
+    def _end_rub(self):
+        for o in self.rub[0]:
+            o.setVisible(True)
+        for o in self.rub[1]:
+            self.scene().removeItem(o)
+        self.rub = (), ()
 
     def remove(self, items):
         gone = [m for m in self.doc.items if any(m is x or m.__dict__.get("group") and m.__dict__.get("group") == x.__dict__.get("group") for x in items)]
@@ -2689,6 +2736,8 @@ class PdfView(QGraphicsView):
         else:
             m.x, m.y, m.w, m.h = min(start.x(), x), min(start.y(), y), abs(x - start.x()), abs(y - start.y())
         self.temp.sync()
+        if kind == "marker":
+            self._show_rub()
 
     def mouseReleaseEvent(self, e):
         self.touch()

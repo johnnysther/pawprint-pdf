@@ -315,6 +315,7 @@ class Move:
         self.sunk = set()  # Fields that can no longer take the typed value. A redaction, or the value put in that field before, was merged into the page content
         self.gone = {}  # Areas on deleted pages that were covered at an earlier save
         self.halves = {}  # Pages split in half {old page: [(new page, rect remaining on that page)]}
+        self.marks = {}  # Covers moved together with the content under them {old mark: new mark}
 
     def spots(self, n, r, back=False):
         """The new page holding rectangle r (x, y, width, height) of page n before the change, and the rect within it. Two if it straddles the split. With back, where the
@@ -376,11 +377,12 @@ class Move:
         d.draft = {**more, **draft}
         d.hands = tuple({**a, **b} for a, b in zip(people or [{}] * len(hands), [x for x, _ in hands] or [{}] * len(people)))
         self.lost = gone, tuple(x for _, x in hands)
-        gone = {}
+        gone, marks = {}, {b: a for a, b in self.marks.items()} if back else self.marks
 
         def turn(hid):
             out = {}
             for k, n in hid.items():
+                k = marks.get(k, k)
                 if n is None:
                     out[k] = self.gone.get(k)
                     continue
@@ -753,6 +755,7 @@ class MainWindow(Framed, QMainWindow):
         self.place_timer = QTimer(self, singleShot=True, interval=QApplication.doubleClickInterval(), timeout=lambda: self._place_panel(self._busy()))
         self.setAcceptDrops(True)
         self.view = PdfView(self.vault, self.store)
+        self.view.lift = self._lift_lit
         v = self.view
         v.two, v.cover, v.single = self.laid("two"), self.laid("cover"), self.laid("single")
         v.noted.connect(self._noted)
@@ -3401,7 +3404,7 @@ class MainWindow(Framed, QMainWindow):
         def mark():
             st = v.marker
             v.drop_selection()
-            v.add([Ink(k, [(r[0], (r[1] + r[3]) / 2), (r[2], (r[1] + r[3]) / 2)], st["color"], (r[3] - r[1]) * .9, True) for r in rects], select=False)
+            v.put_lit([Ink(k, [(r[0], (r[1] + r[3]) / 2), (r[2], (r[1] + r[3]) / 2)], st["color"], (r[3] - r[1]) * .9, True) for r in rects], True)
 
         def hide():
             v.drop_selection()
@@ -3451,6 +3454,9 @@ class MainWindow(Framed, QMainWindow):
         if not ms and v.mode in ("select", "body") and v._line_under(n, QPointF(*pt), True):
             add("이 줄 편집", lambda: v.edit_at(n, QPointF(*pt)))
             m.addSeparator()
+        if not ms and v.mode in ("select", "body"):
+            from .gridwork import menu
+            menu(self, m, n, pt)
         if pic and not ms and _here.pagepic.menu(self, m, n, QPointF(*pt)):
             pic = None
         if pic:  # One that is not in the page content itself, such as in a stamp annotation
@@ -4750,6 +4756,11 @@ class MainWindow(Framed, QMainWindow):
         lay = self._new_panel("본문 편집")
         lay.addWidget(label("수정할 텍스트를 클릭하세요. 내용을 바꾸고 Enter를 누르면 적용됩니다.\n\n텍스트 옆에 표시되는 도구 모음에서 글꼴, 크기, 색을 바꾸거나 텍스트를 굵게 표시할 수 있습니다.\n\n편집을 끝내려면 Esc를 누르세요.", wrap=True))
         lay.addWidget(button("찾기 및 바꾸기", lambda: self._safe(self.open_find)))
+
+        def pick():
+            from .gridwork import pick
+            pick(self)
+        lay.addWidget(button("표 편집", lambda: self._safe(pick), tip="표의 행, 열, 셀을 삽입·삭제하거나 나누고 병합"))
         lay.addStretch(1)
 
     def _p_hand(self, _):
@@ -5815,8 +5826,21 @@ class MainWindow(Framed, QMainWindow):
         from .measuring import Ruler
         self.ruler = Ruler(self)
 
+    def _lift_lit(self, n, gone):
+        """Take highlighter strokes saved earlier out of page n, so that they can be changed. False if that is not possible."""
+        from .. import lit
+        d = self.doc
+        try:
+            data = self._heavy(lambda: lit.lifted(d.data, n, gone))
+        except engine.BAD:
+            return False
+        if data is None:
+            return False
+        self.change(data, stay=d.items)
+        return True
+
     def _p_marker(self, _):
-        self._pen("형광펜", self.view.marker, ["#ffd400", "#7be07b", "#7cc7ff", "#ff9bc2"], "형광펜은 가로로 반듯하게 그어집니다. 비스듬히 그으려면 Shift를 누른 채 드래그하세요.")
+        self._pen("형광펜", self.view.marker, ["#ffd400", "#7be07b", "#7cc7ff", "#ff9bc2"], "형광펜은 기본적으로 가로로 그어집니다. 비스듬히 그으려면 Shift 키를 누른 채 드래그하세요.\n\n잘못 그은 부분은 반대 방향으로 드래그해 지울 수 있습니다.")
 
     def _p_ink(self, ms):
         lay = self._new_panel("형광펜" if all(m.marker for m in ms) else "치수" if all(m.label for m in ms) else "도형" if all(m.kind for m in ms) else "펜")

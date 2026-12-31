@@ -1775,28 +1775,18 @@ def to_images(data, folder, stem, wide=1600, pages=None):
     return out
 
 
-_LIT = re.compile(rb"q\s+1 j\s+1 J\s+/fitzca3535 gs\s+(?:[-.\d]+ [-.\d]+ m\s+[-.\d]+ [-.\d]+ l\s+)([.\d]+) w\s+[-. \d]+ RG S\s+Q(?=\s|$)")  # How engine._put writes a highlighter line
-
-
 def without_notes(data):
     """The document without notes and highlights: annotations of those kinds, and highlighter lines this program wrote into the page."""
-    from .engine import contents, drop_notes, number_notes, part_contents, stream
+    from . import lit
+    from .engine import drop_notes, number_notes
     with opened(data) as d:
         ns = [p.number for p in d if any(kind in (fitz.PDF_ANNOT_TEXT, fitz.PDF_ANNOT_HIGHLIGHT) for _, kind, _ in p.annot_xrefs())]
         number_notes(d, ns)
         for n in ns:
             drop_notes(d[n], lambda a: a.type[0] in (fitz.PDF_ANNOT_TEXT, fitz.PDF_ANNOT_HIGHLIGHT))
         for n in range(len(d)):
-            for x in contents(d[n]):
-                raw = stream(d, x)
-                new = _LIT.sub(lambda m: b"" if float(m[1]) >= 4 else m[0], raw) if b"/fitzca3535 gs" in raw else raw
-                if new != raw:
-                    part_contents(d, d.page_xref(n))
-                    y = d.get_new_xref()  # Another page may share the content
-                    d.update_object(y, "<<>>")
-                    d.update_stream(y, new)
-                    kind, v = d.xref_get_key(d.page_xref(n), "Contents")
-                    d.xref_set_key(d.page_xref(n), "Contents", re.sub(rf"(?<!\d){x} 0 R", f"{y} 0 R", v))
+            if old := [spans for i, spans in lit.written(d[n]) if i.width >= 4]:
+                lit.take_out(d, n, old)
         return d.tobytes()
 
 
